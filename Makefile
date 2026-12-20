@@ -1,7 +1,7 @@
 # lanproxy-nx: Switch builds run inside the lanproxy-build Docker image
 # (devkitA64 + libnx). Set IN_DOCKER=1 to run the Switch steps directly
 # (e.g. in CI).
-VERSION := 0.1.0
+VERSION := 0.1.1
 BUILD_UNIX := $(shell date +%s)
 export LANPROXY_BUILD_UNIX := $(BUILD_UNIX)
 DOCKER_IMAGE := lanproxy-build
@@ -43,7 +43,7 @@ release:
 # Host tests: SOCKS5 handshake + destination classification, no Switch needed.
 host-test:
 	$(CXX) -std=c++17 -Wall -Wextra -O1 -g -fsanitize=address,undefined \
-	  -Inative/socks -o /tmp/lanproxy-host-test tests/host_test.cpp native/socks/socks5.cpp
+	  -Inative/socks -Inative/ctl -o /tmp/lanproxy-host-test tests/host_test.cpp native/socks/socks5.cpp
 	/tmp/lanproxy-host-test
 
 clean:

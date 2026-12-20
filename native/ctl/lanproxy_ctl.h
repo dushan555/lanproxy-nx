@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 #define LANPROXY_CTL_SERVICE "lanp:ctl"
-#define LANPROXY_CTL_VERSION 1
+#define LANPROXY_CTL_VERSION 2
 
 enum {
     LANPROXY_STATE_OFF = 0,       // proxy disabled by the user (overlay/config)
@@ -30,7 +30,14 @@ typedef struct {
     uint32_t enabled;  // 1 = capture on, 0 = off (direct)
 } LanproxyCtlSetEnabled;
 
+// cmd 2 (version 2+): set proxy address, effective immediately and
+// persisted to config.ini. text is "a.b.c.d:port", NUL-terminated.
+typedef struct {
+    char text[64];
+} LanproxyCtlSetProxy;
+
 #ifdef __cplusplus
 static_assert(sizeof(LanproxyCtlStatus) == 44, "LanproxyCtlStatus layout");
 static_assert(sizeof(LanproxyCtlSetEnabled) == 4, "LanproxyCtlSetEnabled layout");
+static_assert(sizeof(LanproxyCtlSetProxy) == 64, "LanproxyCtlSetProxy layout");
 #endif

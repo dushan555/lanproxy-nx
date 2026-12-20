@@ -33,6 +33,9 @@ enabled=on
 ```
 
 - `enabled=off`：开机不捕获（overlay 里可临时打开，重启恢复配置值）。
+- 运行时改代理：overlay 里 Proxy 行按 A，数字键盘输入 `IP:端口`
+  （预填当前值），确认后立即生效并写回本文件的 `proxy=` 行
+  （其他行保留），不用拔卡不用重启。格式不对不改。
 - `config/lanproxy-nx/disabled` 文件存在时 sysmodule 开机直接退出（急停）。
 
 ## 回滚

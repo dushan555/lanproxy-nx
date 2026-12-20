@@ -5,6 +5,7 @@
 // never in socks5_client.{hpp,cpp}.
 #include "socks5.hpp"
 #include "dst.hpp"
+#include "proxy_addr.hpp"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -517,6 +518,49 @@ int main() {
         if (lanproxy::IsDirectV6(v6global)) g_failures++;
         if (!lanproxy::IsDirectV6(v6ula)) g_failures++;
         if (!lanproxy::IsDirectV6(v6ll)) g_failures++;
+    }
+    // Proxy address parsing + config rewrite (proxy_addr.hpp).
+    {
+        uint8_t ip[4]; uint16_t port;
+        CHECK(lanproxy::ParseProxyAddr("192.168.1.15:7897", ip, &port));
+        CHECK(ip[0]==192 && ip[1]==168 && ip[2]==1 && ip[3]==15 && port==7897);
+        CHECK(lanproxy::ParseProxyAddr("0.0.0.0:1", ip, &port) && port==1);
+        CHECK(lanproxy::ParseProxyAddr("255.255.255.255:65535", ip, &port) && port==65535);
+        const char *bad[] = {"", "192.168.1.15", "192.168.1.15:", ":7897",
+            "192.168.1.256:7897", "192.168.1:7897", "192.168.1.15.1:7897",
+            "192.168.01.15:7897", "192.168.1.15:0", "192.168.1.15:65536",
+            "192.168.1.15:07897", "192.168.1.15:7897x", " 192.168.1.15:7897",
+            "192.168.1.15:7897 ", "a.b.c.d:7897", "192.168.1.-1:7897",
+            "192.168.1.15:-1", "192..1.15:7897", nullptr};
+        for (const char *b : bad) CHECK(!lanproxy::ParseProxyAddr(b, ip, &port));
+        // untouched on failure
+        ip[0]=9; port=9;
+        CHECK(!lanproxy::ParseProxyAddr("999.1.1.1:1", ip, &port));
+        CHECK(ip[0]==9 && port==9);
+
+        char out[512];
+        int n = lanproxy::RewriteConfigProxy(
+            "# comment\nproxy=10.0.0.1:1\nenabled=off\n", "192.168.1.15:7897", out, sizeof out);
+        CHECK(n > 0 && std::string(out) == "# comment\nproxy=192.168.1.15:7897\nenabled=off\n");
+        n = lanproxy::RewriteConfigProxy("enabled=on\n", "1.2.3.4:5", out, sizeof out);
+        CHECK(n > 0 && std::string(out) == "enabled=on\nproxy=1.2.3.4:5\n");
+        n = lanproxy::RewriteConfigProxy("", "1.2.3.4:5", out, sizeof out);
+        CHECK(n > 0 && std::string(out) == "proxy=1.2.3.4:5\n");
+        n = lanproxy::RewriteConfigProxy(nullptr, "1.2.3.4:5", out, sizeof out);
+        CHECK(n > 0 && std::string(out) == "proxy=1.2.3.4:5\n");
+        // duplicate proxy= lines dropped, first replaced in place
+        n = lanproxy::RewriteConfigProxy("proxy=1.1.1.1:1\nenabled=on\nproxy=2.2.2.2:2\n",
+                                         "3.3.3.3:3", out, sizeof out);
+        CHECK(n > 0 && std::string(out) == "proxy=3.3.3.3:3\nenabled=on\n");
+        // no trailing newline in input
+        n = lanproxy::RewriteConfigProxy("enabled=on", "1.2.3.4:5", out, sizeof out);
+        CHECK(n > 0 && std::string(out) == "enabled=on\nproxy=1.2.3.4:5\n");
+        // CRLF proxy line replaced cleanly, other CRLF lines preserved
+        n = lanproxy::RewriteConfigProxy("proxy=1.1.1.1:1\r\nenabled=on\r\n", "3.3.3.3:3", out, sizeof out);
+        CHECK(n > 0 && std::string(out) == "proxy=3.3.3.3:3\nenabled=on\r\n");
+        // too small buffer
+        char tiny[8];
+        CHECK(lanproxy::RewriteConfigProxy("enabled=on\n", "192.168.1.15:7897", tiny, sizeof tiny) == -1);
     }
     std::printf("\n%d checks, %d failures -> %s\n", g_checks, g_failures,
                 g_failures == 0 ? "PASS" : "FAIL");

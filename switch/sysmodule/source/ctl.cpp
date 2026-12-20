@@ -1,7 +1,9 @@
 // See ctl.hpp. Fixed-size struct parameters only (see lanproxy_ctl.h).
 #include <stratosphere.hpp>
 
+#include "config_file.hpp"
 #include "ctl.hpp"
+#include "proxy_addr.hpp"
 #include "lanproxy_ctl.h"
 #include "log.hpp"
 #include "stack_watch.hpp"
@@ -9,7 +11,8 @@
 
 #define LANPROXY_CTL_INTERFACE_INFO(C, H)                                                                                 \
     AMS_SF_METHOD_INFO(C, H, 0, Result, GetStatus,  (sf::Out<::LanproxyCtlStatus> out), (out))                            \
-    AMS_SF_METHOD_INFO(C, H, 1, Result, SetEnabled, (::LanproxyCtlSetEnabled in, sf::Out<u32> out_ok), (in, out_ok))
+    AMS_SF_METHOD_INFO(C, H, 1, Result, SetEnabled, (::LanproxyCtlSetEnabled in, sf::Out<u32> out_ok), (in, out_ok)) \
+    AMS_SF_METHOD_INFO(C, H, 2, Result, SetProxy,   (::LanproxyCtlSetProxy in, sf::Out<u32> out_ok), (in, out_ok))
 
 AMS_SF_DEFINE_INTERFACE(ams::ctl, ICtl, LANPROXY_CTL_INTERFACE_INFO, 0x6C70636C)
 
@@ -25,6 +28,22 @@ namespace ams::ctl {
             Result SetEnabled(::LanproxyCtlSetEnabled in, sf::Out<u32> out_ok) {
                 state::SetEnabled(in.enabled != 0);
                 Log("lanproxy: capture %s (overlay)", in.enabled ? "on" : "off");
+                out_ok.SetValue(1);
+                R_SUCCEED();
+            }
+
+            Result SetProxy(::LanproxyCtlSetProxy in, sf::Out<u32> out_ok) {
+                in.text[sizeof in.text - 1] = 0;
+                state::Proxy proxy;
+                if (!lanproxy::ParseProxyAddr(in.text, proxy.ipv4, &proxy.port)) {
+                    Log("lanproxy: overlay proxy rejected: %s", in.text);
+                    out_ok.SetValue(0);
+                    R_SUCCEED();
+                }
+                proxy.configured = true;
+                state::SetProxy(proxy);  // effective for the next connect
+                const bool saved = PersistProxyConfig(in.text);
+                Log("lanproxy: proxy %s (overlay, config.ini %s)", in.text, saved ? "updated" : "NOT updated");
                 out_ok.SetValue(1);
                 R_SUCCEED();
             }

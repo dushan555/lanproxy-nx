@@ -25,6 +25,8 @@
 #include <new>
 
 #include "bsd_mitm.hpp"
+#include "config_file.hpp"
+#include "proxy_addr.hpp"
 #include "ctl.hpp"
 #include "log.hpp"
 #include "stack_watch.hpp"
@@ -110,20 +112,9 @@ namespace ams {
         }
 
         bool ParseProxy(const char *text, state::Proxy *out) {
-            const char *colon = std::strrchr(text, ':');
-            if (!colon || colon == text) return false;
-            char ip[48];
-            const size_t n = static_cast<size_t>(colon - text);
-            if (n >= sizeof ip) return false;
-            std::memcpy(ip, text, n);
-            ip[n] = 0;
-            in_addr addr;
-            if (inet_pton(AF_INET, ip, &addr) != 1) return false;
-            const long port = std::strtol(colon + 1, nullptr, 10);
-            if (port < 1 || port > 65535) return false;
+            // Same strict parser the overlay and ctl SetProxy use.
+            if (!lanproxy::ParseProxyAddr(text, out->ipv4, &out->port)) return false;
             out->configured = true;
-            std::memcpy(out->ipv4, &addr, 4);
-            out->port = static_cast<u16>(port);
             return true;
         }
 
@@ -139,6 +130,16 @@ namespace ams {
         }
 
     }  // namespace
+
+    bool PersistProxyConfig(const char *proxy_text) {
+        // Static buffers: ctl thread stack is 0x2000, keep 2 KB off it.
+        static char in[2_KB];
+        static char out[2_KB + 128];
+        if (ReadWholeFile(ConfigPath, in, sizeof in) < 0) in[0] = 0;
+        const int n = lanproxy::RewriteConfigProxy(in, proxy_text, out, sizeof out);
+        if (n < 0) return false;
+        return WriteWholeFile(ConfigPath, out, static_cast<size_t>(n));
+    }
 
     void Log(const char *fmt, ...) {
         char line[600];
@@ -188,7 +189,7 @@ namespace ams {
         static_cast<void>(fs::CreateDirectory("sdmc:/config"));
         static_cast<void>(fs::CreateDirectory(ConfigDir));
         OpenLog();
-        Log("lanproxy-nx sysmodule 0.1.0 starting");
+        Log("lanproxy-nx sysmodule 0.1.1 starting");
         if (FileExists(DisabledPath)) {
             Log("%s exists: staying disabled", DisabledPath);
             return;
