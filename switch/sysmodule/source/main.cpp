@@ -37,6 +37,7 @@ namespace ams {
         constexpr const char ConfigDir[] = "sdmc:/config/lanproxy-nx";
         constexpr const char ConfigPath[] = "sdmc:/config/lanproxy-nx/config.ini";
         constexpr const char DisabledPath[] = "sdmc:/config/lanproxy-nx/disabled";
+        constexpr const char StartingPath[] = "sdmc:/config/lanproxy-nx/starting";
         constexpr const char LogPath[] = "sdmc:/config/lanproxy-nx/sysmodule.log";
         constexpr const char OldLogPath[] = "sdmc:/config/lanproxy-nx/sysmodule.log.1";
         constexpr s64 LogMaxSize = 512_KB;
@@ -45,6 +46,15 @@ namespace ams {
         constexpr size_t MallocBufferSize = 0x100000;
         static_assert(MallocBufferSize % os::MemoryPageSize == 0);
         alignas(os::MemoryPageSize) constinit u8 g_malloc_buffer[MallocBufferSize];
+
+        bool WriteWholeFile(const char *path, const void *data, size_t len) {
+            static_cast<void>(fs::DeleteFile(path));
+            if (R_FAILED(fs::CreateFile(path, static_cast<s64>(len)))) return false;
+            fs::FileHandle f;
+            if (R_FAILED(fs::OpenFile(std::addressof(f), path, fs::OpenMode_Write))) return false;
+            ON_SCOPE_EXIT { fs::CloseFile(f); };
+            return R_SUCCEEDED(fs::WriteFile(f, 0, data, len, fs::WriteOption::Flush));
+        }
 
         bool FileExists(const char *path) {
             fs::DirectoryEntryType type;
@@ -184,6 +194,21 @@ namespace ams {
             return;
         }
 
+        // Crash-loop guard: 3 boots in a row that died within 3 minutes
+        // (starting file never cleared) -> stay off via the disabled file.
+        {
+            char buf[16] = {};
+            const int count = ReadWholeFile(StartingPath, buf, sizeof buf) > 0 ? std::atoi(buf) : 0;
+            if (count >= 3) {
+                Log("crash guard: 3 early deaths in a row; disabling (delete %s and %s to retry)", DisabledPath, StartingPath);
+                WriteWholeFile(DisabledPath, "crash guard\n", 12);
+                static_cast<void>(fs::DeleteFile(StartingPath));
+                return;
+            }
+            char out[16];
+            WriteWholeFile(StartingPath, out, util::SNPrintf(out, sizeof out, "%d", count + 1));
+        }
+
         Config cfg;
         LoadConfig(cfg);
         state::Proxy proxy;
@@ -202,17 +227,23 @@ namespace ams {
             UpdateLocalNet();
         }
 
-        if (!bsd_mitm::Start()) {
-            Log("lanproxy: MITM failed to start; exiting");
-            return;
+        bool mitm_up = bsd_mitm::Start();
+        if (!mitm_up) {
+            Log("lanproxy: MITM not registered (another bsd MITM, e.g. tailscale-nx, may own it); retrying every 30 s");
         }
         if (!ctl::Start()) Log("lanproxy: ctl service failed; overlay won't work");
 
         Log("lanproxy: running");
-        // Housekeeping: keep the LAN exclusion current as Wi-Fi comes and goes.
-        while (true) {
+        // Housekeeping: LAN exclusion current, MITM registration retry,
+        // crash-guard clear once stable for 3 minutes.
+        for (int round = 0;; round++) {
             os::SleepThread(TimeSpan::FromSeconds(10));
             UpdateLocalNet();
+            if (round == 17) static_cast<void>(fs::DeleteFile(StartingPath));
+            if (!mitm_up && round % 3 == 2) {
+                mitm_up = bsd_mitm::Start();
+                if (mitm_up) Log("lanproxy: MITM registered on retry");
+            }
         }
     }
 
