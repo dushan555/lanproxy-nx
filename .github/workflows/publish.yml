@@ -1,0 +1,33 @@
+# Pushing to main (or a v* tag, or manual dispatch) builds the release zip
+# in the same Docker image as local builds and uploads it as an artifact.
+name: Publish
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+
+      - name: Build the image
+        run: make docker-image
+
+      - name: Build the release zip
+        run: make release
+
+      - name: Keep the zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-zip
+          path: dist/lanproxy-nx-*.zip

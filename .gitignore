@@ -1,0 +1,14 @@
+dist/
+target/
+switch/sysmodule/build/
+switch/sysmodule/dist/
+switch/sysmodule/*.elf
+switch/sysmodule/*.nso
+switch/sysmodule/*.npdm
+switch/sysmodule/*.nsp
+switch/sysmodule/*.map
+switch/overlay/build/
+switch/overlay/*.elf
+switch/overlay/*.ovl
+switch/overlay/*.nacp
+switch/overlay/*.map

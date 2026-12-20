@@ -1,0 +1,182 @@
+// LanProxy overlay: status and on/off for the lanproxy-nx sysmodule,
+// through its lanp:ctl service (native/ctl/lanproxy_ctl.h).
+// Derived from tailscale-nx's overlay (GPL-2.0).
+#define TESLA_INIT_IMPL
+#include <tesla.hpp>
+
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+
+#include "lanproxy_ctl.h"
+
+namespace {
+
+    // Atmosphère's sm makes a request for an unregistered service wait, so
+    // check existence first (the sysmodule may not be running).
+    bool ServiceExists(const char *name) {
+        u8 has = 0;
+        const SmServiceName sn = smEncodeName(name);
+        Result rc = 0;
+        tsl::hlp::doWithSmSession([&] { rc = tipcDispatchInOut(smGetServiceSessionTipc(), 65100, sn, has); });
+        return R_SUCCEEDED(rc) && (has & 1);
+    }
+
+    namespace ctl {
+
+        struct Snapshot {
+            bool have = false;
+            bool status_ok = false;
+            LanproxyCtlStatus status = {};
+        };
+
+        Thread g_thread;
+        bool g_started = false;
+        UEvent g_wake;
+        Mutex g_mutex;
+        Snapshot g_snap;
+        std::atomic<int> g_set_enabled{-1};
+        std::atomic<bool> g_quit{false};
+        std::atomic<bool> g_wanted{true};
+
+        void Main(void *) {
+            Service session = {};
+            bool open = false;
+            while (!g_quit) {
+                if (!g_wanted) {
+                    if (open) {
+                        serviceClose(&session);
+                        open = false;
+                    }
+                } else if (!open) {
+                    bool ok = false;
+                    tsl::hlp::doWithSmSession([&] {
+                        ok = ServiceExists(LANPROXY_CTL_SERVICE) &&
+                             R_SUCCEEDED(smGetService(&session, LANPROXY_CTL_SERVICE));
+                    });
+                    open = ok;
+                }
+                Snapshot s;
+                s.have = open;
+                if (open) {
+                    const int want = g_set_enabled.exchange(-1);
+                    if (want >= 0) {
+                        LanproxyCtlSetEnabled in = {static_cast<uint32_t>(want)};
+                        u32 ok = 0;
+                        serviceDispatchInOut(&session, 1, in, ok);
+                    }
+                    s.status_ok = R_SUCCEEDED(serviceDispatchOut(&session, 0, s.status));
+                    if (!s.status_ok) {
+                        serviceClose(&session);
+                        open = false;
+                        s.have = false;
+                    }
+                }
+                mutexLock(&g_mutex);
+                g_snap = s;
+                mutexUnlock(&g_mutex);
+                waitSingle(waiterForUEvent(&g_wake), 500'000'000ull);
+            }
+            if (open) serviceClose(&session);
+        }
+
+        void Wake() { ueventSignal(&g_wake); }
+
+        void Start() {
+            ueventCreate(&g_wake, true);
+            mutexInit(&g_mutex);
+            g_started = R_SUCCEEDED(threadCreate(&g_thread, Main, nullptr, nullptr, 0x4000, 0x2C, -2)) &&
+                        R_SUCCEEDED(threadStart(&g_thread));
+        }
+
+        void Finish() {
+            if (!g_started) return;
+            g_quit = true;
+            Wake();
+            if (R_SUCCEEDED(waitSingleHandle(g_thread.handle, 1'000'000'000ull))) threadClose(&g_thread);
+        }
+
+        Snapshot Get() {
+            mutexLock(&g_mutex);
+            const Snapshot s = g_snap;
+            mutexUnlock(&g_mutex);
+            return s;
+        }
+
+    }  // namespace ctl
+
+    class MainGui : public tsl::Gui {
+        public:
+            tsl::elm::Element *createUI() override {
+                auto *frame = new tsl::elm::OverlayFrame("LanProxy", "lanproxy-nx 0.1.0");
+                auto *list = new tsl::elm::List();
+                m_status = new tsl::elm::ListItem("Status", "");
+                list->addItem(m_status);
+                m_proxy = new tsl::elm::ListItem("Proxy", "");
+                list->addItem(m_proxy);
+                m_toggle = new tsl::elm::ToggleListItem("Capture homebrew TCP", false);
+                m_toggle->setStateChangedListener([](bool on) {
+                    ctl::g_set_enabled = on ? 1 : 0;
+                    ctl::Wake();
+                });
+                list->addItem(m_toggle);
+                m_counts = new tsl::elm::ListItem("Proxied / failed / direct", "");
+                list->addItem(m_counts);
+                list->addItem(new tsl::elm::ListItem("UDP", "direct"));
+                frame->setContent(list);
+                Refresh();
+                return frame;
+            }
+
+            void update() override {
+                if (++m_frames % 30 != 0) return;
+                Refresh();
+            }
+
+        private:
+            void Refresh() {
+                const ctl::Snapshot s = ctl::Get();
+                if (!s.have || !s.status_ok) {
+                    m_status->setValue("sysmodule not running");
+                    m_proxy->setValue("-");
+                    m_counts->setValue("-");
+                    return;
+                }
+                const LanproxyCtlStatus &st = s.status;
+                m_status->setValue(st.state == LANPROXY_STATE_ON    ? "on"
+                                   : st.state == LANPROXY_STATE_OFF ? "off"
+                                                                    : "no proxy configured");
+                char buf[64];
+                if (st.state == LANPROXY_STATE_NO_PROXY) {
+                    m_proxy->setValue("set proxy= in config.ini");
+                } else {
+                    std::snprintf(buf, sizeof buf, "%u.%u.%u.%u:%u", st.proxy_ipv4[0], st.proxy_ipv4[1], st.proxy_ipv4[2],
+                                  st.proxy_ipv4[3], st.proxy_port);
+                    m_proxy->setValue(buf);
+                }
+                if (m_toggle->getState() != (st.state == LANPROXY_STATE_ON) && ctl::g_set_enabled.load() < 0) {
+                    m_toggle->setState(st.state == LANPROXY_STATE_ON);
+                }
+                std::snprintf(buf, sizeof buf, "%u / %u / %u", st.proxied, st.failed, st.direct);
+                m_counts->setValue(buf);
+            }
+
+            tsl::elm::ListItem *m_status = nullptr;
+            tsl::elm::ListItem *m_proxy = nullptr;
+            tsl::elm::ToggleListItem *m_toggle = nullptr;
+            tsl::elm::ListItem *m_counts = nullptr;
+            u32 m_frames = 0;
+    };
+
+    class LanProxyOverlay : public tsl::Overlay {
+        public:
+            void initServices() override { ctl::Start(); }
+            void exitServices() override { ctl::Finish(); }
+            std::unique_ptr<tsl::Gui> loadInitialGui() override { return initially<MainGui>(); }
+    };
+
+}  // namespace
+
+int main(int argc, char **argv) {
+    return tsl::loop<LanProxyOverlay>(argc, argv);
+}
