@@ -12,8 +12,9 @@ Switch homebrew 的局域网出口：所有 homebrew 的 TCP 连接自动经局�
 派生自 [tailscale-nx](https://github.com/UnderwaterOverground/tailscale-nx)
 （GPL-2.0）：homebrew/forwarder session 判定、MITM server 脚手架、克隆
 backend session 来自其 bsd_mitm；引擎层换成 connect 时 SOCKS5 重定向。
-Program ID `4200000000004C50`，与 tailscale-nx 可共存（尾网 100.64/10 在
-直连排除表内）。
+Program ID `4200000000004C50`。注意：sm 对 bsd 服务只允许一个 MITM，
+**不能与 tailscale-nx 同时启用**（后注册的会失败并在日志里说明）；二选一，
+或把另一个的 boot2 flag 删掉。
 
 ## 安装
 

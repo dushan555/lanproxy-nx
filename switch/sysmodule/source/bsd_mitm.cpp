@@ -307,6 +307,7 @@ namespace ams::bsd_mitm {
             int domain = AF_INET;
             int type = 0;
             bool redirected = false;
+            bool tombstone = false;  // handshake failed: fd closed by us, app Close() is a no-op
             sockaddr_storage peer = {};  // original destination, for getpeername
             socklen_t peer_len = 0;
         };
@@ -403,6 +404,16 @@ namespace ams::bsd_mitm {
                 R_SUCCEED();
             }
 
+            // After a failed redirect the fd is connected to the proxy and
+            // cannot go back to unconnected: close it and leave a tombstone
+            // so the app's Close() is a no-op instead of closing a reused fd.
+            void FailFd(s32 fd) {
+                m_backend->Close(fd);
+                std::scoped_lock lk(m_fds_mutex);
+                m_fds[fd].tombstone = true;
+                m_fds[fd].redirected = false;
+            }
+
             bool GetFd(s32 fd, FdInfo *out) {
                 std::scoped_lock lk(m_fds_mutex);
                 const auto it = m_fds.find(fd);
@@ -429,7 +440,7 @@ namespace ams::bsd_mitm {
                 const sockaddr *sa = AddrIn(addr);
                 FdInfo info;
                 const state::Proxy proxy = state::GetProxy();
-                const bool capture = sa && GetFd(fd, &info) && info.type == SOCK_STREAM && state::Enabled() && proxy.configured;
+                const bool capture = sa && GetFd(fd, &info) && !info.tombstone && !info.redirected && info.type == SOCK_STREAM && state::Enabled() && proxy.configured;
                 if (!capture || IsDirectDst(sa)) {
                     if (capture) state::NoteDirect();
                     R_RETURN(sm::mitm::ResultShouldForwardToSession());
@@ -461,6 +472,7 @@ namespace ams::bsd_mitm {
                 if (r.ret < 0) {
                     state::NoteFailed();
                     Log("lanproxy: pid %lu fd %d connect to %s: proxy unreachable (errno %d)", m_client_info.process_id.value, fd, dst, r.err);
+                    FailFd(fd);
                     R_RETURN(Reply(out_ret, out_errno, r));
                 }
 
@@ -484,6 +496,7 @@ namespace ams::bsd_mitm {
                     state::NoteFailed();
                     Log("lanproxy: pid %lu fd %d connect to %s: SOCKS5 failed (error %d, reply %u)",
                         m_client_info.process_id.value, fd, dst, static_cast<int>(res.error), res.reply_code);
+                    FailFd(fd);
                     R_RETURN(Reply(out_ret, out_errno, VResult{-1, SocksErrno(res.error)}));
                 }
 
@@ -510,10 +523,16 @@ namespace ams::bsd_mitm {
             }
 
             Result Close(sf::Out<s32> out_ret, sf::Out<s32> out_errno, s32 fd) {
+                bool tombstone = false;
                 {
                     std::scoped_lock lk(m_fds_mutex);
-                    m_fds.erase(fd);
+                    const auto it = m_fds.find(fd);
+                    if (it != m_fds.end()) {
+                        tombstone = it->second.tombstone;
+                        m_fds.erase(it);
+                    }
                 }
+                if (tombstone) R_RETURN(Reply(out_ret, out_errno, VResult{0, 0}));
                 R_RETURN(Reply(out_ret, out_errno, m_backend->Close(fd)));
             }
     };
@@ -592,7 +611,7 @@ namespace ams::bsd_mitm {
 
         constinit SystemServerManager *g_system_server_manager = nullptr;
 
-        constexpr size_t NumThreads = 6;
+        constexpr size_t NumThreads = 12;  // a blocking SOCKS5 handshake holds its thread
         constexpr size_t ThreadStackSize = 0x5000;
         alignas(os::MemoryPageSize) constinit u8 g_thread_stacks[NumThreads][ThreadStackSize];
         constinit os::ThreadType g_threads[NumThreads];

@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 
 #include "bsd_mitm.hpp"
 #include "ctl.hpp"
@@ -216,3 +217,39 @@ namespace ams {
     }
 
 }
+
+namespace ams {
+
+    // A crash in this process: log where (offsets for addr2line), uninstall
+    // the MITM so sm doesn't abort on the next bsd session, exit only us.
+    void ExceptionHandler(FatalErrorContext *ctx) {
+        static char line[640];
+        const u64 base = ctx->module_base;
+        auto off = [base](u64 a) { return a >= base ? a - base : a; };
+        int n = util::SNPrintf(line, sizeof line, "CRASH desc 0x%x: pc +0x%lx lr +0x%lx far 0x%lx sp 0x%lx base 0x%lx x0 0x%lx x1 0x%lx; trace",
+                               ctx->error_desc, off(ctx->pc), off(ctx->lr), ctx->far, ctx->sp, base, ctx->gprs[0], ctx->gprs[1]);
+        for (u64 i = 0; i < ctx->stack_trace_size && i < 12 && n < static_cast<int>(sizeof line) - 24; i++) {
+            n += util::SNPrintf(line + n, sizeof line - n, " +0x%lx", off(ctx->stack_trace[i]));
+        }
+        if (n > static_cast<int>(sizeof line) - 2) n = sizeof line - 2;
+        line[n++] = '\n';
+        if (g_log_open) {
+            static_cast<void>(fs::WriteFile(g_log_file, g_log_offset, line, n, fs::WriteOption::Flush));
+        }
+        bsd_mitm::UninstallForExit();
+        svcExitProcess();
+        __builtin_unreachable();
+    }
+
+}
+
+// libstratosphere routes operator new/delete through its allocator only when
+// asked; send them to malloc (backed by g_malloc_buffer).
+void *operator new(size_t size) { return std::malloc(size); }
+void *operator new(size_t size, const std::nothrow_t &) { return std::malloc(size); }
+void operator delete(void *p) { std::free(p); }
+void operator delete(void *p, size_t) { std::free(p); }
+void *operator new[](size_t size) { return std::malloc(size); }
+void *operator new[](size_t size, const std::nothrow_t &) { return std::malloc(size); }
+void operator delete[](void *p) { std::free(p); }
+void operator delete[](void *p, size_t) { std::free(p); }
