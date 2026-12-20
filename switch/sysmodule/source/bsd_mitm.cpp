@@ -449,18 +449,28 @@ namespace ams::bsd_mitm {
                 char dst[64];
                 FormatAddr(sa, dst, sizeof dst);
 
-                // Connect the real socket to the proxy instead.
+                // Connect the real socket to the proxy instead. Bounded:
+                // a blocking socket to a dead proxy address would otherwise
+                // sit in connect() for the full TCP timeout, and a dozen of
+                // those exhaust the MITM thread pool and freeze every
+                // homebrew socket call. Force non-blocking, poll with a
+                // deadline, restore the app's flags afterwards.
+                // Wire values (bsd service): F_GETFL=3, F_SETFL=4,
+                // O_NONBLOCK=0x800 (libnx translates for its own callers).
+                constexpr int WireFGetFl = 3, WireFSetFl = 4, WireNonBlock = 0x800;
+                const VResult fl = m_backend->Fcntl(fd, WireFGetFl, 0);
+                const bool restore_flags = fl.ret >= 0 && !(fl.ret & WireNonBlock) &&
+                                           m_backend->Fcntl(fd, WireFSetFl, fl.ret | WireNonBlock).ret >= 0;
                 sockaddr_in proxy_addr = {};
                 proxy_addr.sin_family = AF_INET;
                 std::memcpy(&proxy_addr.sin_addr, proxy.ipv4, 4);
                 proxy_addr.sin_port = htons(proxy.port);
                 VResult r = m_backend->Connect(fd, reinterpret_cast<sockaddr *>(&proxy_addr), sizeof proxy_addr);
                 if (r.ret < 0 && r.err == WireEInProgress) {
-                    // Non-blocking socket: wait for the LAN connect to finish.
                     pollfd p = {};
                     p.fd = fd;
                     p.events = POLLOUT;
-                    const VResult pr = m_backend->Poll(&p, 1, 10000);
+                    const VResult pr = m_backend->Poll(&p, 1, 5000);
                     int so_error = 0;
                     socklen_t len = sizeof so_error;
                     if (pr.ret > 0 && m_backend->GetSockOpt(fd, 1 /* SOL_SOCKET */, 4 /* SO_ERROR */, &so_error, &len).ret >= 0 && so_error == 0) {
@@ -507,6 +517,7 @@ namespace ams::bsd_mitm {
                     std::memcpy(&stored.peer, sa, addr.GetSize() <= sizeof stored.peer ? addr.GetSize() : sizeof stored.peer);
                     stored.peer_len = static_cast<socklen_t>(addr.GetSize());
                 }
+                if (restore_flags) m_backend->Fcntl(fd, WireFSetFl, fl.ret);
                 state::NoteProxied();
                 Log("lanproxy: pid %lu fd %d connect to %s via proxy: ok", m_client_info.process_id.value, fd, dst);
                 R_RETURN(Reply(out_ret, out_errno, VResult{0, 0}));

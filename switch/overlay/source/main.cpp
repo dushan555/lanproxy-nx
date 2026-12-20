@@ -238,7 +238,7 @@ namespace {
     class MainGui : public tsl::Gui {
         public:
             tsl::elm::Element *createUI() override {
-                auto *frame = new tsl::elm::OverlayFrame("LanProxy", "lanproxy-nx 0.1.2");
+                auto *frame = new tsl::elm::OverlayFrame("LanProxy", "lanproxy-nx 0.1.3");
                 auto *list = new tsl::elm::List();
                 m_status = new tsl::elm::ListItem("Status", "");
                 list->addItem(m_status);
