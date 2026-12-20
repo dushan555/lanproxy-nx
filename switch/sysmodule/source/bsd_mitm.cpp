@@ -608,13 +608,18 @@ namespace ams::bsd_mitm {
             return size;
         }
 
+        // GCC speculatively devirtualizes to the bsd:u manager's type (24
+        // sessions) and warns our smaller heap object can't hold one; that
+        // path is never taken (same as tailscale-nx).
+        #pragma GCC diagnostic push
+        #pragma GCC diagnostic ignored "-Warray-bounds"
         bool StartSystemMitm(s32 priority) {
             if (const size_t real = RealPointerBuffer("bsd:s"); real > PointerBufferSize) {
                 Log("bsd mitm: bsd:s unusable (pointer buffer 0x%zx); not serving it", real);
                 return false;
             }
             static os::ThreadType thread;
-            void *stack = std::aligned_alloc(os::ThreadStackAlignment, ThreadStackSize);
+            void *stack = ::aligned_alloc(os::ThreadStackAlignment, ThreadStackSize);
             if (stack) stack_watch::Paint(stack, ThreadStackSize);
             if (!stack || R_FAILED(os::CreateThread(&thread, LoopSystemServerThread, nullptr, stack, ThreadStackSize, priority))) {
                 Log("bsd mitm: cannot create bsd:s thread; not serving it");
@@ -638,6 +643,7 @@ namespace ams::bsd_mitm {
             os::StartThread(&thread);
             return true;
         }
+        #pragma GCC diagnostic pop
 
     }  // namespace
 
