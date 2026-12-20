@@ -40,6 +40,7 @@ namespace {
         Mutex g_proxy_mutex;
         char g_set_proxy[64] = {};       // pending SetProxy text, empty: none
         std::atomic<bool> g_proxy_pending{false};
+        std::atomic<int> g_proxy_result{-1};  // -1 none, 0 failed, 1 saved
         std::atomic<bool> g_quit{false};
         std::atomic<bool> g_wanted{true};
 
@@ -75,7 +76,8 @@ namespace {
                         std::snprintf(in.text, sizeof in.text, "%s", g_set_proxy);
                         mutexUnlock(&g_proxy_mutex);
                         u32 ok = 0;
-                        serviceDispatchInOut(&session, 2, in, ok);
+                        const Result rc = serviceDispatchInOut(&session, 2, in, ok);
+                        g_proxy_result = (R_SUCCEEDED(rc) && ok) ? 1 : 0;
                     }
                     s.status_ok = R_SUCCEEDED(serviceDispatchOut(&session, 0, s.status));
                     if (!s.status_ok) {
@@ -118,57 +120,139 @@ namespace {
 
     }  // namespace ctl
 
-    // System keyboard for "a.b.c.d:port" (number pad with . and : keys).
-    // Runs on the GUI thread from the click listener; the ctl thread only
-    // dispatches afterwards, so a slow typist never blocks status polls
-    // from being queued (they resume when the keyboard closes).
-    // Returns false on cancel.
-    bool EditProxyText(char *buf, size_t cap) {
-        SwkbdConfig kbd;
-        if (R_FAILED(swkbdCreate(&kbd, 0))) return false;
-        swkbdConfigMakePresetDefault(&kbd);
-        swkbdConfigSetType(&kbd, SwkbdType_NumPad);
-        swkbdConfigSetLeftOptionalSymbolKey(&kbd, ".");
-        swkbdConfigSetRightOptionalSymbolKey(&kbd, ":");
-        swkbdConfigSetHeaderText(&kbd, "Proxy IP:port");
-        swkbdConfigSetGuideText(&kbd, "e.g. 192.168.1.15:7897");
-        swkbdConfigSetInitialText(&kbd, buf);
-        swkbdConfigSetStringLenMax(&kbd, 21);  // "255.255.255.255:65535"
-        const Result rc = swkbdShow(&kbd, buf, cap);
-        swkbdClose(&kbd);
-        return R_SUCCEEDED(rc);
-    }
+    // Built-in IP:port editor (swkbd does not open from an overlay applet).
+    // Left/right picks a field, up/down adjusts it (hold to repeat, faster
+    // the longer it is held), ZL/ZR -/+100 and X/Y -/+1000 on the port,
+    // A sends SetProxy and returns, B cancels.
+    class EditGui : public tsl::Gui {
+        public:
+            EditGui(const uint8_t ipv4[4], uint16_t port) {
+                for (int i = 0; i < 4; i++) m_fields[i] = ipv4[i];
+                m_fields[4] = port;
+            }
+
+            tsl::elm::Element *createUI() override {
+                auto *frame = new tsl::elm::OverlayFrame("LanProxy", "Edit proxy");
+                auto *list = new tsl::elm::List();
+                const char *names[5] = {"IP segment 1", "IP segment 2", "IP segment 3", "IP segment 4", "Port"};
+                for (int i = 0; i < 5; i++) {
+                    m_items[i] = new tsl::elm::ListItem(names[i], "");
+                    list->addItem(m_items[i]);
+                }
+                m_preview = new tsl::elm::ListItem("Proxy", "");
+                list->addItem(m_preview);
+                list->addItem(new tsl::elm::ListItem("Left/Right", "choose field"));
+                list->addItem(new tsl::elm::ListItem("Up/Down (hold)", "+1 / -1"));
+                list->addItem(new tsl::elm::ListItem("ZL/ZR, X/Y", "port -/+100, -/+1000"));
+                list->addItem(new tsl::elm::ListItem("A / B", "save / cancel"));
+                frame->setContent(list);
+                Refresh();
+                return frame;
+            }
+
+            bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState &, HidAnalogStickState,
+                             HidAnalogStickState) override {
+                if (keysDown & HidNpadButton_B) {
+                    tsl::goBack();
+                    return true;
+                }
+                if (keysDown & HidNpadButton_A) {
+                    char text[64];
+                    std::snprintf(text, sizeof text, "%d.%d.%d.%d:%d", m_fields[0], m_fields[1], m_fields[2],
+                                  m_fields[3], m_fields[4]);
+                    mutexLock(&ctl::g_proxy_mutex);
+                    std::snprintf(ctl::g_set_proxy, sizeof ctl::g_set_proxy, "%s", text);
+                    mutexUnlock(&ctl::g_proxy_mutex);
+                    ctl::g_proxy_result = -1;
+                    ctl::g_proxy_pending = true;
+                    ctl::Wake();
+                    tsl::goBack();
+                    return true;
+                }
+                if (keysDown & (HidNpadButton_AnyLeft | HidNpadButton_AnyRight)) {
+                    m_sel = (m_sel + ((keysDown & HidNpadButton_AnyRight) ? 1 : 4)) % 5;
+                    requestFocus(m_items[m_sel], tsl::FocusDirection::None, false);
+                    Refresh();
+                    return true;
+                }
+                if (keysDown & (HidNpadButton_ZL | HidNpadButton_ZR | HidNpadButton_X | HidNpadButton_Y)) {
+                    int delta = 0;
+                    if (keysDown & HidNpadButton_ZL) delta -= 100;
+                    if (keysDown & HidNpadButton_ZR) delta += 100;
+                    if (keysDown & HidNpadButton_X) delta -= 1000;
+                    if (keysDown & HidNpadButton_Y) delta += 1000;
+                    Adjust(4, delta);  // port shortcuts, wherever the cursor is
+                    return true;
+                }
+                // Up/down: one step on press, then hold-to-repeat with
+                // acceleration (every 4 frames after 20, every 2 after 70).
+                const int dir = (keysHeld & HidNpadButton_AnyUp) ? 1 : (keysHeld & HidNpadButton_AnyDown) ? -1 : 0;
+                if (dir == 0) {
+                    m_hold = 0;
+                    m_hold_dir = 0;
+                    return false;
+                }
+                if (dir != m_hold_dir) {
+                    m_hold_dir = dir;
+                    m_hold = 0;
+                }
+                const bool step = (keysDown & (HidNpadButton_AnyUp | HidNpadButton_AnyDown)) || m_hold == 0 ||
+                                  (m_hold > 20 && m_hold % (m_hold > 70 ? 2 : 4) == 0);
+                if (step) Adjust(m_sel, dir * (m_hold > 130 ? 5 : 1));
+                m_hold++;
+                return true;  // consumed: list focus must not move
+            }
+
+        private:
+            void Adjust(int field, int delta) {
+                const int hi = field < 4 ? 255 : 65535;
+                int v = m_fields[field] + delta;
+                if (v < 0) v = 0;
+                if (v > hi) v = hi;
+                if (field == 4 && v < 1) v = 1;
+                m_fields[field] = v;
+                Refresh();
+            }
+
+            void Refresh() {
+                for (int i = 0; i < 5; i++) {
+                    char buf[32];
+                    std::snprintf(buf, sizeof buf, "%s%d%s", i == m_sel ? "< " : "", m_fields[i],
+                                  i == m_sel ? " >" : "");
+                    m_items[i]->setValue(buf);
+                }
+                char buf[64];
+                std::snprintf(buf, sizeof buf, "%d.%d.%d.%d:%d", m_fields[0], m_fields[1], m_fields[2], m_fields[3],
+                              m_fields[4]);
+                m_preview->setValue(buf);
+            }
+
+            int m_fields[5];
+            int m_sel = 0;
+            int m_hold = 0;
+            int m_hold_dir = 0;
+            tsl::elm::ListItem *m_items[5] = {};
+            tsl::elm::ListItem *m_preview = nullptr;
+    };
 
     class MainGui : public tsl::Gui {
         public:
             tsl::elm::Element *createUI() override {
-                auto *frame = new tsl::elm::OverlayFrame("LanProxy", "lanproxy-nx 0.1.1");
+                auto *frame = new tsl::elm::OverlayFrame("LanProxy", "lanproxy-nx 0.1.2");
                 auto *list = new tsl::elm::List();
                 m_status = new tsl::elm::ListItem("Status", "");
                 list->addItem(m_status);
                 m_proxy = new tsl::elm::ListItem("Proxy (A to edit)", "");
-                m_proxy->setClickListener([this](u64 keys) {
+                m_proxy->setClickListener([](u64 keys) {
                     if (!(keys & HidNpadButton_A)) return false;
-                    char text[64] = {};
+                    uint8_t ipv4[4] = {192, 168, 1, 1};
+                    uint16_t port = 7897;
                     const ctl::Snapshot snap = ctl::Get();
                     if (snap.have && snap.status_ok && snap.status.state != LANPROXY_STATE_NO_PROXY) {
-                        std::snprintf(text, sizeof text, "%u.%u.%u.%u:%u", snap.status.proxy_ipv4[0],
-                                      snap.status.proxy_ipv4[1], snap.status.proxy_ipv4[2], snap.status.proxy_ipv4[3],
-                                      snap.status.proxy_port);
+                        for (int i = 0; i < 4; i++) ipv4[i] = snap.status.proxy_ipv4[i];
+                        port = snap.status.proxy_port;
                     }
-                    if (!EditProxyText(text, sizeof text)) return true;  // cancelled
-                    uint8_t ipv4[4];
-                    uint16_t port;
-                    if (!lanproxy::ParseProxyAddr(text, ipv4, &port)) {
-                        m_proxy->setValue("invalid IP:port, not changed");
-                        m_msg_frames = 180;  // ~3 s before Refresh overwrites
-                        return true;
-                    }
-                    mutexLock(&ctl::g_proxy_mutex);
-                    std::snprintf(ctl::g_set_proxy, sizeof ctl::g_set_proxy, "%s", text);
-                    mutexUnlock(&ctl::g_proxy_mutex);
-                    ctl::g_proxy_pending = true;
-                    ctl::Wake();
+                    tsl::changeTo<EditGui>(ipv4, port);
                     return true;
                 });
                 list->addItem(m_proxy);
@@ -193,6 +277,11 @@ namespace {
 
         private:
             void Refresh() {
+                const int result = ctl::g_proxy_result.exchange(-1);
+                if (result >= 0) {
+                    m_proxy->setValue(result ? "saved" : "save failed");
+                    m_msg_frames = 180;
+                }
                 if (m_msg_frames > 0) m_msg_frames -= 30;
                 const ctl::Snapshot s = ctl::Get();
                 if (!s.have || !s.status_ok) {

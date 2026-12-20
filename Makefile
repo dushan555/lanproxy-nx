@@ -1,7 +1,7 @@
 # lanproxy-nx: Switch builds run inside the lanproxy-build Docker image
 # (devkitA64 + libnx). Set IN_DOCKER=1 to run the Switch steps directly
 # (e.g. in CI).
-VERSION := 0.1.1
+VERSION := 0.1.2
 BUILD_UNIX := $(shell date +%s)
 export LANPROXY_BUILD_UNIX := $(BUILD_UNIX)
 DOCKER_IMAGE := lanproxy-build

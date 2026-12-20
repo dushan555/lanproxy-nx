@@ -189,7 +189,7 @@ namespace ams {
         static_cast<void>(fs::CreateDirectory("sdmc:/config"));
         static_cast<void>(fs::CreateDirectory(ConfigDir));
         OpenLog();
-        Log("lanproxy-nx sysmodule 0.1.1 starting");
+        Log("lanproxy-nx sysmodule 0.1.2 starting");
         if (FileExists(DisabledPath)) {
             Log("%s exists: staying disabled", DisabledPath);
             return;

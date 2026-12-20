@@ -42,7 +42,7 @@ include $(DEVKITPRO)/libnx/switch_rules
 #---------------------------------------------------------------------------------
 APP_TITLE	:=	LanProxy
 APP_AUTHOR	:=	UnderwaterOverground
-APP_VERSION :=	0.1.1
+APP_VERSION :=	0.1.2
 
 TARGET		:=	lanproxy-nx
 BUILD		:=	build
