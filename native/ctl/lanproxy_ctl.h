@@ -31,6 +31,6 @@ typedef struct {
 } LanproxyCtlSetEnabled;
 
 #ifdef __cplusplus
-static_assert(sizeof(LanproxyCtlStatus) == 48, "LanproxyCtlStatus layout");
+static_assert(sizeof(LanproxyCtlStatus) == 44, "LanproxyCtlStatus layout");
 static_assert(sizeof(LanproxyCtlSetEnabled) == 4, "LanproxyCtlSetEnabled layout");
 #endif
